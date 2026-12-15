@@ -66,6 +66,8 @@
         OUT_PICKUP_OBJECT: 3456,
         OUT_USE_FLOOR: 99,
         OUT_USE_WALL: 210,
+        OUT_FURNITURE_POSTIT_PLACE: 2248,
+        OUT_SET_ITEM_DATA: 3666,
 
         IN_OBJECT_ADD: 1534,
         IN_OBJECT_REMOVE: 2703,
@@ -4372,6 +4374,9 @@
                 if (!res.ok && !res.refused && !abortTask) {
                     res = await colocarComConfirmacao(itemId, `${itemId} ${mobi.location.trim()}`, 1100);
                 }
+                if (res.ok && ['9CCEFF', 'FF9CFF', '9CFF9C', 'FFFF33'].includes(String(mobi.state || '').toUpperCase())) {
+                    enviarWS(new PacketWriter(HEADERS.OUT_SET_ITEM_DATA).int(parseInt(itemId, 10)).str(String(mobi.state).toUpperCase()).str('').build());
+                }
                 if (!res.ok) falhasBloqueadas.push({ mobi, itemId, cmd, isWall: true });
 
                 const restante = delayPlace - (Date.now() - t0);
@@ -7602,6 +7607,281 @@
         }
     }
 
+    function abrirGeradorMosaicoPostIt() {
+        const antigo = document.getElementById('postit-mosaic-modal');
+        if (antigo) antigo.remove();
+
+        const STICKIE_PALETTE = [
+            { hex: '9CCEFF', r: 156, g: 206, b: 255, nome: 'Azul' },
+            { hex: 'FF9CFF', r: 255, g: 156, b: 255, nome: 'Rosa' },
+            { hex: '9CFF9C', r: 156, g: 255, b: 156, nome: 'Verde' },
+            { hex: 'FFFF33', r: 255, g: 255, b: 51, nome: 'Amarelo' }
+        ];
+
+        const modal = document.createElement('div');
+        modal.id = 'postit-mosaic-modal';
+        modal.style.cssText = `
+            position: fixed; inset: 0; background: rgba(2,6,23,0.78); z-index: 2147483647;
+            display: flex; align-items: center; justify-content: center; font-family: 'Segoe UI', system-ui, sans-serif;
+        `;
+        modal.innerHTML = `
+            <div style="width:460px;max-width:94vw;max-height:92vh;overflow-y:auto;background:#0b0e14;border:1px solid #1e293b;border-radius:10px;padding:14px;color:#e2e8f0;box-shadow:0 20px 50px rgba(0,0,0,0.85);">
+                <div style="display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1e293b;padding-bottom:8px;margin-bottom:10px;">
+                    <b style="color:#facc15;font-size:13px;">Mosaico de Post-its na Parede (4 Cores)</b>
+                    <span id="pm-close" style="cursor:pointer;color:#94a3b8;font-size:15px;">X</span>
+                </div>
+                <canvas id="pm-canvas" width="320" height="240" style="width:100%;max-height:240px;object-fit:contain;background:#05070a;border:1px dashed #334155;border-radius:6px;image-rendering:pixelated;margin-bottom:8px;"></canvas>
+                <div style="font-size:11px;color:#94a3b8;text-align:center;margin-bottom:8px;" id="pm-info">Carregue uma imagem ou cole (Ctrl+V).</div>
+
+                <div class="rc-row">
+                    <input type="file" id="pm-file" accept="image/*" style="display:none">
+                    <button id="pm-pick" class="rc-btn rc-btn-primary" style="flex:1.2;">Escolher Imagem</button>
+                    <select id="pm-mode" class="rc-select" style="flex:1.4;">
+                        <option value="dither">4 Cores (Dither Atkinson)</option>
+                        <option value="flat">4 Cores (Blocos)</option>
+                        <option value="sil_dark">Silhueta (Ignora Claro)</option>
+                        <option value="sil_light">Silhueta (Ignora Escuro)</option>
+                    </select>
+                </div>
+
+                <div class="rc-row">
+                    <label style="font-size:11px;color:#94a3b8;">Grade (L x A):</label>
+                    <input id="pm-w" class="rc-input" type="number" value="24" min="4" max="64" style="width:58px;">
+                    <input id="pm-h" class="rc-input" type="number" value="18" min="4" max="64" style="width:58px;">
+                    <label style="font-size:11px;color:#94a3b8;">Parede:</label>
+                    <select id="pm-side" class="rc-select" style="width:74px;">
+                        <option value="l">Esq (l)</option>
+                        <option value="r">Dir (r)</option>
+                    </select>
+                </div>
+
+                <div class="rc-row">
+                    <label style="font-size:11px;color:#94a3b8;">wX/wY:</label>
+                    <input id="pm-wx" class="rc-input" type="number" value="1" style="width:50px;">
+                    <input id="pm-wy" class="rc-input" type="number" value="1" style="width:50px;">
+                    <label style="font-size:11px;color:#94a3b8;">lX/lY:</label>
+                    <input id="pm-lx" class="rc-input" type="number" value="0" style="width:52px;">
+                    <input id="pm-ly" class="rc-input" type="number" value="-200" style="width:58px;">
+                </div>
+
+                <div class="rc-row">
+                    <label style="font-size:11px;color:#94a3b8;">Passo X/Y:</label>
+                    <input id="pm-sx" class="rc-input" type="number" value="12" min="4" max="40" style="width:55px;">
+                    <input id="pm-sy" class="rc-input" type="number" value="14" min="4" max="40" style="width:55px;">
+                    <button id="pm-tall-wall" class="rc-btn rc-btn-cyan" style="flex:1;" title="Aumenta wallHeight para 15 no quarto atual">Aumentar Parede (H=15)</button>
+                </div>
+
+                <div class="rc-row" style="margin-top:8px;">
+                    <button id="pm-save-cloner" class="rc-btn rc-btn-amber" style="flex:1;">Salvar p/ Comprar (Cloner)</button>
+                    <button id="pm-build-now" class="rc-btn rc-btn-emerald" style="flex:1;">Colar Mosaico Agora</button>
+                </div>
+            </div>
+        `;
+        document.body.appendChild(modal);
+
+        let loadedImg = null;
+        let lastItems = [];
+
+        const closestColor = (r, g, b) => {
+            let best = STICKIE_PALETTE[0], bestD = Infinity;
+            for (const c of STICKIE_PALETTE) {
+                const d = (r - c.r) ** 2 + (g - c.g) ** 2 + (b - c.b) ** 2;
+                if (d < bestD) { bestD = d; best = c; }
+            }
+            return best;
+        };
+
+        const resolverSpritePostIt = () => {
+            for (const [k, v] of furniDimsMap.entries()) {
+                if (k.startsWith('I_') && String(v?.name || '').toLowerCase() === 'post_it') {
+                    return parseInt(k.slice(2), 10);
+                }
+            }
+            return 1356479577;
+        };
+
+        const gerarGrid = () => {
+            const canvas = document.getElementById('pm-canvas');
+            const ctx = canvas.getContext('2d');
+            const w = Math.max(4, Math.min(64, parseInt(document.getElementById('pm-w').value, 10) || 24));
+            const h = Math.max(4, Math.min(64, parseInt(document.getElementById('pm-h').value, 10) || 18));
+            const mode = document.getElementById('pm-mode').value;
+            const side = document.getElementById('pm-side').value;
+            const wx = parseInt(document.getElementById('pm-wx').value, 10) || 0;
+            const wy = parseInt(document.getElementById('pm-wy').value, 10) || 0;
+            const lx0 = parseInt(document.getElementById('pm-lx').value, 10) || 0;
+            const ly0 = parseInt(document.getElementById('pm-ly').value, 10) || 0;
+            const sx = parseInt(document.getElementById('pm-sx').value, 10) || 12;
+            const sy = parseInt(document.getElementById('pm-sy').value, 10) || 14;
+
+            canvas.width = w * 8;
+            canvas.height = h * 8;
+            ctx.fillStyle = '#0f172a';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            if (!loadedImg) return;
+
+            const off = document.createElement('canvas');
+            off.width = w;
+            off.height = h;
+            const octx = off.getContext('2d');
+            octx.drawImage(loadedImg, 0, 0, w, h);
+            const imgData = octx.getImageData(0, 0, w, h);
+            const d = imgData.data;
+
+            const buf = new Float32Array(w * h * 3);
+            for (let i = 0; i < w * h; i++) {
+                buf[i * 3] = d[i * 4];
+                buf[i * 3 + 1] = d[i * 4 + 1];
+                buf[i * 3 + 2] = d[i * 4 + 2];
+            }
+
+            lastItems = [];
+            const spriteId = resolverSpritePostIt();
+
+            for (let y = 0; y < h; y++) {
+                for (let x = 0; x < w; x++) {
+                    const idx = (y * w + x) * 3;
+                    const alpha = d[(y * w + x) * 4 + 3];
+                    if (alpha < 64) continue;
+
+                    const r = Math.max(0, Math.min(255, buf[idx]));
+                    const g = Math.max(0, Math.min(255, buf[idx + 1]));
+                    const b = Math.max(0, Math.min(255, buf[idx + 2]));
+                    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+
+                    if (mode === 'sil_dark' && lum > 205) continue;
+                    if (mode === 'sil_light' && lum < 55) continue;
+
+                    const picked = closestColor(r, g, b);
+                    if (mode === 'dither') {
+                        const er = (r - picked.r) / 8;
+                        const eg = (g - picked.g) / 8;
+                        const eb = (b - picked.b) / 8;
+                        const pushErr = (nx, ny) => {
+                            if (nx >= 0 && nx < w && ny >= 0 && ny < h) {
+                                const ni = (ny * w + nx) * 3;
+                                buf[ni] += er; buf[ni + 1] += eg; buf[ni + 2] += eb;
+                            }
+                        };
+                        pushErr(x + 1, y); pushErr(x + 2, y);
+                        pushErr(x - 1, y + 1); pushErr(x, y + 1); pushErr(x + 1, y + 1);
+                        pushErr(x, y + 2);
+                    }
+
+                    ctx.fillStyle = `#${picked.hex}`;
+                    ctx.fillRect(x * 8, y * 8, 7, 7);
+
+                    const rawLx = lx0 + x * sx;
+                    const tileShift = Math.floor(rawLx / 32);
+                    const localLx = ((rawLx % 32) + 32) % 32;
+                    const tileX = side === 'r' ? wx + tileShift : wx;
+                    const tileY = side === 'l' ? wy + tileShift : wy;
+                    const localLy = ly0 + y * sy;
+
+                    lastItems.push({
+                        spriteId,
+                        spriteName: 'post_it',
+                        type: 'I',
+                        key: `I_${spriteId}`,
+                        location: `:w=${tileX},${tileY} l=${localLx},${localLy} ${side}`,
+                        state: picked.hex,
+                        stuffData: picked.hex
+                    });
+                }
+            }
+            document.getElementById('pm-info').textContent = `${w}x${h} -> ${lastItems.length} Post-its necessarios`;
+        };
+
+        const loadFile = (file) => {
+            if (!file) return;
+            const rd = new FileReader();
+            rd.onload = () => {
+                const img = new Image();
+                img.onload = () => { loadedImg = img; gerarGrid(); };
+                img.src = rd.result;
+            };
+            rd.readAsDataURL(file);
+        };
+
+        const onPaste = (e) => {
+            for (const item of (e.clipboardData?.items || [])) {
+                if (item.type.startsWith('image/')) { loadFile(item.getAsFile()); break; }
+            }
+        };
+        window.addEventListener('paste', onPaste);
+
+        const fechar = () => {
+            window.removeEventListener('paste', onPaste);
+            modal.remove();
+        };
+        document.getElementById('pm-close').onclick = fechar;
+        modal.onclick = (e) => { if (e.target === modal) fechar(); };
+
+        document.getElementById('pm-pick').onclick = () => document.getElementById('pm-file').click();
+        document.getElementById('pm-file').onchange = (e) => loadFile(e.target.files?.[0]);
+        ['pm-mode', 'pm-w', 'pm-h', 'pm-side', 'pm-wx', 'pm-wy', 'pm-lx', 'pm-ly', 'pm-sx', 'pm-sy'].forEach(id => {
+            document.getElementById(id).onchange = gerarGrid;
+        });
+
+        document.getElementById('pm-tall-wall').onclick = () => {
+            if (!liveRoom.floorplan) return alert('Entre em um quarto primeiro!');
+            const pkt = buildRoomModelSavePacket(
+                liveRoom.floorplan,
+                liveRoom.doorX || 0,
+                liveRoom.doorY || 0,
+                liveRoom.doorDir || 2,
+                liveRoom.wallThickness || 0,
+                liveRoom.floorThickness || 0,
+                15
+            );
+            enviarWS(pkt);
+            updateUIStatus('Parede aumentada para H=15 (OUT 875).');
+        };
+
+        document.getElementById('pm-save-cloner').onclick = async () => {
+            if (lastItems.length === 0) return alert('Carregue uma imagem primeiro!');
+            roomData = { ...criarSalaVazia(), wallFurni: lastItems.map((it, idx) => ({ ...it, id: String(8000000 + idx) })) };
+            await salvarQuartoPersistente(roomData);
+            refreshOverview();
+            updateUIStatus(`Mosaico salvo (${lastItems.length} Post-its)! Use 1. Copiar & Comprar e 3. Construir.`);
+            fechar();
+        };
+
+        document.getElementById('pm-build-now').onclick = async () => {
+            if (lastItems.length === 0) return alert('Carregue uma imagem primeiro!');
+            if (rodando) return alert('Ja existe uma acao em andamento!');
+            fechar();
+            rodando = true;
+            abortTask = false;
+            try {
+                await carregarInventarioCompleto();
+                const spriteId = resolverSpritePostIt();
+                const disponiveis = (inventory || []).filter(it => it.type === 'I' && it.spriteId === spriteId).map(it => it.itemId);
+                if (disponiveis.length < lastItems.length) {
+                    const cont = confirm(`Voce tem ${disponiveis.length} Post-its no inventario e o mosaico pede ${lastItems.length}. Colocar ate onde der?`);
+                    if (!cont) return;
+                }
+                const limite = Math.min(disponiveis.length, lastItems.length);
+                for (let i = 0; i < limite; i++) {
+                    if (abortTask) break;
+                    const itemId = disponiveis[i];
+                    const alvo = lastItems[i];
+                    enviarWS(new PacketWriter(HEADERS.OUT_FURNITURE_POSTIT_PLACE).int(itemId).str(alvo.location).build());
+                    await sleep(45);
+                    enviarWS(new PacketWriter(HEADERS.OUT_SET_ITEM_DATA).int(itemId).str(alvo.state).str('').build());
+                    showProgress(i + 1, limite);
+                    if (i % 5 === 0 || i === limite - 1) updateUIStatus(`Post-it [${i + 1}/${limite}]...`);
+                    await sleep(60);
+                }
+                updateUIStatus(abortTask ? 'Mosaico interrompido.' : `Mosaico concluido (${limite} Post-its).`);
+            } finally {
+                rodando = false;
+                refreshOverview();
+            }
+        };
+    }
+
     // ==========================================
     // 18. INTERFACE IMGUI SUITE v11.0
     // ==========================================
@@ -7810,9 +8090,10 @@
                     <button id="btn-rotate-all" class="rc-btn rc-btn-cyan" style="flex:1.2;">Girar +90</button>
                 </div>
 
-                <div class="rc-sec-title">Wireds Salvos</div>
+                <div class="rc-sec-title">Wireds Salvos & Mosaico</div>
                 <div class="rc-row">
-                    <button id="btn-apply-wired-now" class="rc-btn rc-btn-violet" style="flex:1;">Aplicar Wireds no Quarto Atual</button>
+                    <button id="btn-apply-wired-now" class="rc-btn rc-btn-violet" style="flex:1;">Aplicar Wireds</button>
+                    <button id="btn-postit-mosaic" class="rc-btn rc-btn-amber" style="flex:1;">Mosaico Post-it</button>
                 </div>
             </div>
 
@@ -7900,6 +8181,7 @@
         document.getElementById('btn-move-right').onclick = () => deslocarMobisQuarto(1, 0);
         document.getElementById('btn-rotate-all').onclick = girarMobisQuarto;
         document.getElementById('btn-apply-wired-now').onclick = aplicarWiredsManual;
+        document.getElementById('btn-postit-mosaic').onclick = abrirGeradorMosaicoPostIt;
 
         // Tab Pacotes
         const rerenderSniffer = () => {
