@@ -8,6 +8,7 @@ Com o Tampermonkey ou Violentmonkey instalado, é só abrir o link raw do script
 
 - [`tampermonkey.user.js`](https://raw.githubusercontent.com/xitinhodev/habblet-scripts/main/tampermonkey.user.js) — mimic (fala e visual), auto-reply, disparador e entra/sai
 - [`room-cloner.user.js`](https://raw.githubusercontent.com/xitinhodev/habblet-scripts/main/room-cloner.user.js) — copiar quarto inteiro (chão, parede, altura negativa, pintura) e gerar pixel art / estátua 3D
+- [`camera-imager.user.js`](https://raw.githubusercontent.com/xitinhodev/habblet-scripts/main/camera-imager.user.js) — injetor de fotos na câmera (enviar imagem do PC/URL, pixel art, texto e thumbnail do quarto no atalho `F6`)
 
 ## `tampermonkey.user.js`
 

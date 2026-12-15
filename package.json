@@ -12,6 +12,6 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "test": "node --test tests/*.test.mjs",
-    "check": "node scripts/build.mjs && node --check tampermonkey.user.js && node --check room-cloner.user.js && node --test tests/*.test.mjs"
+    "check": "node scripts/build.mjs && node --check tampermonkey.user.js && node --check room-cloner.user.js && node --check camera-imager.user.js && node --test tests/*.test.mjs"
   }
 }
