@@ -77,7 +77,21 @@
         IN_ITEM_ADD: 2187,
         IN_ITEM_REMOVE: 3208,
         IN_ITEM_UPDATE: 2009,
-        IN_ITEM_DATA: 2202
+        IN_ITEM_DATA: 2202,
+
+        IN_WIRED_TRIGGER: 383,
+        IN_WIRED_ACTION: 1434,
+        IN_WIRED_CONDITION: 1108,
+        IN_WIRED_ADDON: 356,
+        IN_WIRED_SELECTOR: 362,
+        IN_WIRED_SAVE: 1155,
+        IN_WIRED_ERROR: 156,
+        OUT_WIRED_OPEN: 768,
+        OUT_WIRED_TRIGGER_SAVE: 1520,
+        OUT_WIRED_ACTION_SAVE: 2281,
+        OUT_WIRED_CONDITION_SAVE: 3203,
+        OUT_WIRED_ADDON_SAVE: 358,
+        OUT_WIRED_SELECTOR_SAVE: 363
     };
 
     const DEBUG_IGNORE_HEADERS = new Set([3315, 1640]);
@@ -1193,6 +1207,238 @@
         return new PacketWriter(HEADERS.OUT_CHAT).str(texto).int(bubbleId).build();
     }
 
+    const waitersWired = new Map();
+
+    function ehMobiWired(mobi) {
+        if (!mobi) return false;
+        const nome = String(mobi.name || mobi.key || '').toLowerCase();
+        return nome.startsWith('wf_') || nome.includes('wired');
+    }
+
+    function lerDefinicaoWired(reader, kind) {
+        const readIntArr = () => {
+            const cnt = reader.readInt();
+            const arr = [];
+            for (let i = 0; i < cnt && reader.canRead(4); i++) arr.push(reader.readInt());
+            return arr;
+        };
+        const stuffTypeSelectionEnabled = reader.readBool();
+        const furniLimit = reader.readInt();
+        const stuffIds = readIntArr();
+        const stuffTypeId = reader.readInt();
+        const id = reader.readInt();
+        const stringParam = reader.readString();
+        const intParams = readIntArr();
+
+        const varCnt = reader.readInt();
+        const variableIds = [];
+        for (let i = 0; i < varCnt && reader.canRead(8); i++) {
+            variableIds.push([reader.readInt(), reader.readInt()]);
+        }
+
+        const furniSourceTypes = readIntArr();
+        const userSourceTypes = readIntArr();
+        const stuffTypeSelectionCode = reader.readInt();
+
+        // Pula inputSourcesConf (Bf) sem precisar parsear tudo, pois os campos de SAVE ja foram lidos
+        // mas ainda lemos os campos finais de cada subtipo se estiverem no fim do buffer:
+        // Nota: como Bf tem tamanho variavel, lemos os campos do subtipo apenas se nao precisarmos pular Bf;
+        // na pratica delayInPulses / quantifierCode / isFilter / isInvert ficam no fim do pacote.
+        let delayInPulses = 0;
+        let quantifierCode = 0;
+        let isFilter = false;
+        let isInvert = false;
+
+        if (kind === 'action' && reader.remaining() >= 12) {
+            // Ultimos campos de Xf: type(4), delayInPulses(4), conflictingCnt(4) + conflicting(4*cnt)
+            // Lemos a partir do final quando nao ha variaveis complexas ou usamos fallback seguro
+            try {
+                const startPos = reader.pos;
+                const rem = reader.remaining();
+                if (rem >= 12) {
+                    const tail = new DataView(reader.bytes.buffer, reader.bytes.byteOffset + reader.bytes.byteLength - 12, 12);
+                    const maybeCnt = tail.getInt32(8, false);
+                    if (maybeCnt === 0) {
+                        delayInPulses = tail.getInt32(4, false);
+                    }
+                }
+                reader.pos = startPos;
+            } catch {}
+        } else if (kind === 'condition' && reader.remaining() >= 13) {
+            try {
+                const tail = new DataView(reader.bytes.buffer, reader.bytes.byteOffset + reader.bytes.byteLength - 13, 13);
+                quantifierCode = tail.getInt32(8, false);
+                isInvert = tail.getUint8(12) === 1;
+            } catch {}
+        } else if (kind === 'selector' && reader.remaining() >= 6) {
+            try {
+                const tail = new DataView(reader.bytes.buffer, reader.bytes.byteOffset + reader.bytes.byteLength - 6, 6);
+                isFilter = tail.getUint8(4) === 1;
+                isInvert = tail.getUint8(5) === 1;
+            } catch {}
+        }
+
+        return {
+            kind,
+            id,
+            stuffTypeSelectionEnabled,
+            furniLimit,
+            stuffIds,
+            stuffTypeId,
+            stringParam,
+            intParams,
+            variableIds,
+            furniSourceTypes,
+            userSourceTypes,
+            stuffTypeSelectionCode,
+            delayInPulses,
+            quantifierCode,
+            isFilter,
+            isInvert
+        };
+    }
+
+    function buildWiredSavePacket(kind, destId, def, idMap) {
+        const headerMap = {
+            trigger: HEADERS.OUT_WIRED_TRIGGER_SAVE,
+            action: HEADERS.OUT_WIRED_ACTION_SAVE,
+            condition: HEADERS.OUT_WIRED_CONDITION_SAVE,
+            addon: HEADERS.OUT_WIRED_ADDON_SAVE,
+            selector: HEADERS.OUT_WIRED_SELECTOR_SAVE
+        };
+        const headerId = headerMap[kind];
+        if (!headerId) return null;
+
+        const w = new PacketWriter(headerId);
+        w.int(destId);
+
+        const intParams = def.intParams || [];
+        w.int(intParams.length);
+        for (const v of intParams) w.int(v);
+
+        w.str(def.stringParam || '');
+
+        const remappedStuff = [];
+        for (const oldId of (def.stuffIds || [])) {
+            const mapped = idMap.get(String(oldId));
+            if (mapped !== undefined) remappedStuff.push(mapped);
+        }
+        w.int(remappedStuff.length);
+        for (const sid of remappedStuff) w.int(sid);
+
+        if (kind === 'action') w.int(def.delayInPulses || 0);
+        if (kind === 'condition') w.int(def.quantifierCode || 0);
+        if (kind === 'selector') {
+            w.bool(Boolean(def.isFilter));
+            w.bool(Boolean(def.isInvert));
+        }
+
+        w.int(def.stuffTypeSelectionCode || 0);
+
+        const furniSources = def.furniSourceTypes || [];
+        w.int(furniSources.length);
+        for (const fs of furniSources) w.int(fs);
+
+        const userSources = def.userSourceTypes || [];
+        w.int(userSources.length);
+        for (const us of userSources) w.int(us);
+
+        const varIds = def.variableIds || [];
+        w.int(varIds.length);
+        for (const vid of varIds) {
+            if (Array.isArray(vid) && vid.length === 2) {
+                w.int(vid[0]).int(vid[1]);
+            } else {
+                w.int(0).int(Number(vid) || 0);
+            }
+        }
+
+        return w.build();
+    }
+
+    function abrirWiredEReceberConfig(itemId, timeoutMs = 1500) {
+        return new Promise((resolve) => {
+            const numId = Number(itemId);
+            const timer = setTimeout(() => {
+                waitersWired.delete(numId);
+                resolve(null);
+            }, timeoutMs);
+            waitersWired.set(numId, (def) => {
+                clearTimeout(timer);
+                resolve(def);
+            });
+            enviarWS(new PacketWriter(HEADERS.OUT_WIRED_OPEN).int(numId).build());
+        });
+    }
+
+    async function capturarWiredsDoQuarto() {
+        const wireds = (liveRoom.floorFurni || []).filter(ehMobiWired);
+        if (wireds.length === 0) return [];
+        const configs = [];
+        for (let i = 0; i < wireds.length; i++) {
+            const m = wireds[i];
+            updateUIStatus(`⚡ Lendo Wired [${i + 1}/${wireds.length}]...`);
+            const def = await abrirWiredEReceberConfig(m.id, 1500);
+            if (def) {
+                configs.push({
+                    sourceId: String(m.id),
+                    key: m.key,
+                    x: m.x,
+                    y: m.y,
+                    z: m.z,
+                    kind: def.kind,
+                    def
+                });
+            }
+            await sleep(55);
+        }
+        return configs;
+    }
+
+    async function aplicarWiredsQuarto() {
+        const wiredConfigs = roomData.wiredConfigs || [];
+        if (wiredConfigs.length === 0) return 0;
+
+        const offX = areaOffset.active ? areaOffset.dx : 0;
+        const offY = areaOffset.active ? areaOffset.dy : 0;
+
+        // Mapeia ID original -> ID novo no quarto de destino por (key, x, y)
+        const idMap = new Map();
+        const usadosDest = new Set();
+        const liveFloor = liveRoom.floorFurni || [];
+
+        for (const srcItem of (roomData.floorFurni || [])) {
+            const tx = srcItem.x + offX;
+            const ty = srcItem.y + offY;
+            const match = liveFloor.find(lf =>
+                !usadosDest.has(String(lf.id)) &&
+                lf.key === srcItem.key &&
+                lf.x === tx &&
+                lf.y === ty
+            );
+            if (match) {
+                idMap.set(String(srcItem.id), Number(match.id));
+                usadosDest.add(String(match.id));
+            }
+        }
+
+        let aplicados = 0;
+        for (let i = 0; i < wiredConfigs.length; i++) {
+            if (abortTask) break;
+            const wc = wiredConfigs[i];
+            const destId = idMap.get(String(wc.sourceId));
+            if (!destId) continue;
+
+            const pkt = buildWiredSavePacket(wc.kind, destId, wc.def, idMap);
+            if (pkt && enviarWS(pkt)) {
+                aplicados++;
+                updateUIStatus(`⚡ Aplicando Wired [${aplicados}/${wiredConfigs.length}]...`);
+            }
+            await sleep(75);
+        }
+        return aplicados;
+    }
+
     function sanitizarFloorplanParaEnvio(mapStr) {
         if (!mapStr) return '';
         let lines = mapStr
@@ -2174,6 +2420,27 @@
                 const itemIdStr = reader.readString();
                 const dataStr = reader.readString();
                 notificarEstadoAtualizado(itemIdStr, dataStr, HEADERS.IN_ITEM_DATA);
+            }
+            else if (
+                headerId === HEADERS.IN_WIRED_TRIGGER ||
+                headerId === HEADERS.IN_WIRED_ACTION ||
+                headerId === HEADERS.IN_WIRED_CONDITION ||
+                headerId === HEADERS.IN_WIRED_ADDON ||
+                headerId === HEADERS.IN_WIRED_SELECTOR
+            ) {
+                const kindMap = {
+                    [HEADERS.IN_WIRED_TRIGGER]: 'trigger',
+                    [HEADERS.IN_WIRED_ACTION]: 'action',
+                    [HEADERS.IN_WIRED_CONDITION]: 'condition',
+                    [HEADERS.IN_WIRED_ADDON]: 'addon',
+                    [HEADERS.IN_WIRED_SELECTOR]: 'selector'
+                };
+                const def = lerDefinicaoWired(reader, kindMap[headerId]);
+                if (def && waitersWired.has(def.id)) {
+                    const fn = waitersWired.get(def.id);
+                    waitersWired.delete(def.id);
+                    fn(def);
+                }
             }
         } catch (err) {
             console.warn(`[Cloner v8.0 Warn] Header ${headerId}:`, err.message);
@@ -3319,7 +3586,12 @@
     // ==========================================
     async function capturarLiveParaRoomData() {
         await descobrirECarregarFurniData();
-        roomData = JSON.parse(JSON.stringify({ ...liveRoom, captureErrors: liveCaptureErrors }));
+        const copiarWireds = document.getElementById('chk-copy-wired')?.checked !== false;
+        let wiredConfigs = [];
+        if (copiarWireds && (liveRoom.floorFurni || []).some(ehMobiWired)) {
+            wiredConfigs = await capturarWiredsDoQuarto();
+        }
+        roomData = JSON.parse(JSON.stringify({ ...liveRoom, wiredConfigs, captureErrors: liveCaptureErrors }));
         ultimoRecusadosCompra.clear();
         ultimoForaDaLoja.clear();
         ultimoBloqueadosKeys.clear();
@@ -4074,13 +4346,18 @@
                 await aplicarHideWallsEParedes(true, roomData.wallThickness, roomData.floorThickness);
             }
 
-            // Aplica Pintura (piso, papel de parede, paisagem), Toners e Dimmers (luz)
+            // Aplica Pintura (piso, papel de parede, paisagem), Toners, Dimmers (luz) e Wireds
             if (!abortTask && !areaOffset.active) {
                 await aplicarPinturaQuarto(inventory);
                 await aplicarTonersQuarto();
                 await aplicarDimmersQuarto();
             } else if (!abortTask && areaOffset.active) {
                 await aplicarTonersQuarto();
+            }
+
+            const copiarWireds = document.getElementById('chk-copy-wired')?.checked !== false;
+            if (!abortTask && copiarWireds && (roomData.wiredConfigs?.length || 0) > 0) {
+                await aplicarWiredsQuarto();
             }
 
             if (!abortTask) {
@@ -7286,6 +7563,10 @@
                 <label title="Se marcado, varre páginas extras do catálogo caso um item não esteja no índice rápido" style="display: flex; align-items: center; gap: 4px; cursor: pointer; color: #fbbf24; font-size: 10px; background: #1c1d22; padding: 5px 6px; border-radius: 6px; border: 1px solid #2d3039;">
                     <input type="checkbox" id="chk-deep-scan" style="accent-color: #fbbf24; cursor: pointer;">
                     <span>🔎 Busca Extra</span>
+                </label>
+                <label title="Se o quarto tiver Wireds, copia e aplica as configurações deles automaticamente" style="display: flex; align-items: center; gap: 4px; cursor: pointer; color: #f472b6; font-size: 10px; background: #1c1d22; padding: 5px 6px; border-radius: 6px; border: 1px solid #2d3039; grid-column: span 2;">
+                    <input type="checkbox" id="chk-copy-wired" checked style="accent-color: #f472b6; cursor: pointer;">
+                    <span>⚡ Copiar Wireds (se houver no quarto)</span>
                 </label>
             </div>
 
