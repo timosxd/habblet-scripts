@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Habblet Room Cloner
 // @namespace    https://github.com/xitinhodev/habblet-scripts
-// @version      10.3
-// @description  Copia quartos inteiros e gera pixel art / estatua 3D no Habblet.
+// @version      11.0
+// @description  Suite completa de quarto no Habblet: copiar/colar (chao, parede, pintura, wireds), recolhedor rapido, construtor em lote, pixel art / estatua 3D e inspetor de pacotes.
 // @author       xitinho
 // @homepageURL  https://github.com/xitinhodev/habblet-scripts
 // @downloadURL  https://raw.githubusercontent.com/xitinhodev/habblet-scripts/main/room-cloner.user.js
@@ -1891,15 +1891,60 @@
         return { ints, ascii };
     }
 
+    let snifferAtivo = false;
+    let snifferFiltroDir = 'ALL';
+    let snifferFiltroTxt = '';
+    const snifferLogs = [];
+
+    function nomeHeaderConhecido(dir, headerId) {
+        for (const [k, v] of Object.entries(HEADERS)) {
+            if (v !== headerId) continue;
+            if (dir === 'IN' && k.startsWith('IN_')) return k;
+            if (dir === 'OUT' && k.startsWith('OUT_')) return k;
+        }
+        return `${dir}_${headerId}`;
+    }
+
+    function renderizarSnifferLinha(entry) {
+        const box = document.getElementById('cloner-sniffer-log');
+        if (!box) return;
+        const dirOk = snifferFiltroDir === 'ALL' || entry.dir === snifferFiltroDir;
+        const q = snifferFiltroTxt.trim().toLowerCase();
+        const txtOk = !q || entry.name.toLowerCase().includes(q) || String(entry.headerId).includes(q) || entry.ascii.toLowerCase().includes(q);
+        if (!dirOk || !txtOk) return;
+
+        const row = document.createElement('div');
+        row.className = 'rc-pkt-row';
+        row.innerHTML = `<span class="${entry.dir === 'IN' ? 'rc-pkt-in' : 'rc-pkt-out'}">[${entry.dir}]</span> <b>${entry.name}</b> <span class="rc-muted">(${entry.headerId}, ${entry.bodyLen}B)</span> <span class="rc-ascii">${entry.ascii.replace(/[<>&]/g, '')}</span>`;
+        box.appendChild(row);
+        while (box.childNodes.length > 120) box.removeChild(box.firstChild);
+        box.scrollTop = box.scrollHeight;
+    }
+
     function registrarDebugPacote(dir, headerId, bodyUint8) {
-        if (!debugRecAtivo || DEBUG_IGNORE_HEADERS.has(headerId)) return;
+        if ((!debugRecAtivo && !snifferAtivo) || DEBUG_IGNORE_HEADERS.has(headerId)) return;
+        const prev = decodificarPreviewRapido(bodyUint8);
+
+        if (snifferAtivo) {
+            const entry = {
+                dir,
+                headerId,
+                name: nomeHeaderConhecido(dir, headerId),
+                bodyLen: bodyUint8.byteLength,
+                ascii: prev.ascii
+            };
+            snifferLogs.push(entry);
+            if (snifferLogs.length > 300) snifferLogs.shift();
+            renderizarSnifferLinha(entry);
+        }
+
+        if (!debugRecAtivo) return;
         const maxHexBytes = 256;
         const sliceLen = Math.min(bodyUint8.byteLength, maxHexBytes);
         let hex = Array.from(bodyUint8.subarray(0, sliceLen))
             .map(b => b.toString(16).padStart(2, '0')).join(' ');
         if (bodyUint8.byteLength > maxHexBytes) hex += ' ... (+trunc)';
 
-        const prev = decodificarPreviewRapido(bodyUint8);
         debugPackets.push({
             tMs: Date.now() - debugRecStartTs,
             dir,
@@ -2473,7 +2518,7 @@
                 let rxBuffer = new Uint8Array(0);
 
                 ws.send = function (data) {
-                    if (debugRecAtivo) registrarBufferOutDebug(data);
+                    if (debugRecAtivo || snifferAtivo) registrarBufferOutDebug(data);
                     return originalSend.call(this, data);
                 };
 
@@ -2545,7 +2590,7 @@
 
     function enviarWS(buffer) {
         if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN || !rawSend) return false;
-        if (debugRecAtivo) registrarBufferOutDebug(buffer);
+        if (debugRecAtivo || snifferAtivo) registrarBufferOutDebug(buffer);
         rawSend(buffer);
         return true;
     }
@@ -7443,168 +7488,371 @@
     }
 
     // ==========================================
-    // 17. INTERFACE PRO v8.6
+    // 17. FERRAMENTAS EXTRAS (RECOLHER / MOVER EM LOTE / WIRED MANUAL)
     // ==========================================
+    async function recolherMobisQuarto(modo = 'all', filtroTxt = '') {
+        if (rodando) return alert('Ja existe uma acao em andamento! Clique em Parar primeiro.');
+        if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) return alert('WebSocket desconectado!');
+
+        const floorList = (liveRoom.floorFurni || []).map(m => ({ ...m, isWall: false }));
+        const wallList = (liveRoom.wallFurni || []).map(m => ({ ...m, isWall: true }));
+        let alvo = [];
+        const q = filtroTxt.trim().toLowerCase();
+
+        if (modo === 'floor') alvo = floorList;
+        else if (modo === 'wall') alvo = wallList;
+        else if (modo === 'filter') {
+            if (!q) return alert('Digite parte do nome ou key do mobi para filtrar.');
+            alvo = [...floorList, ...wallList].filter(m =>
+                String(m.name || '').toLowerCase().includes(q) ||
+                String(m.key || '').toLowerCase().includes(q)
+            );
+        } else {
+            alvo = [...floorList, ...wallList];
+        }
+
+        if (alvo.length === 0) return updateUIStatus('Nenhum mobi correspondente no quarto atual.');
+        if (!confirm(`Recolher ${alvo.length} mobi(s) para o inventario?`)) return;
+
+        rodando = true;
+        abortTask = false;
+        try {
+            for (let i = 0; i < alvo.length; i++) {
+                if (abortTask) break;
+                const m = alvo[i];
+                enviarWS(buildPickupPacket(m.id, m.isWall));
+                showProgress(i + 1, alvo.length);
+                if (i % 5 === 0 || i === alvo.length - 1) {
+                    updateUIStatus(`Recolhendo [${i + 1}/${alvo.length}]...`);
+                }
+                await sleep(45);
+            }
+            updateUIStatus(abortTask ? 'Recolhimento interrompido.' : `${alvo.length} mobi(s) recolhidos.`);
+        } finally {
+            rodando = false;
+            refreshOverview();
+        }
+    }
+
+    async function deslocarMobisQuarto(dx, dy) {
+        if (rodando) return alert('Ja existe uma acao em andamento! Clique em Parar primeiro.');
+        if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) return alert('WebSocket desconectado!');
+        const floorList = liveRoom.floorFurni || [];
+        if (floorList.length === 0) return updateUIStatus('Nenhum mobi de chao no quarto atual.');
+        if (!dx && !dy) return;
+
+        rodando = true;
+        abortTask = false;
+        try {
+            for (let i = 0; i < floorList.length; i++) {
+                if (abortTask) break;
+                const m = floorList[i];
+                enviarWS(buildMoveFloorPacket(Number(m.id), m.x + dx, m.y + dy, m.dir));
+                showProgress(i + 1, floorList.length);
+                if (i % 5 === 0 || i === floorList.length - 1) {
+                    updateUIStatus(`Deslocando mobis [${i + 1}/${floorList.length}]...`);
+                }
+                await sleep(55);
+            }
+            updateUIStatus(abortTask ? 'Deslocamento interrompido.' : `${floorList.length} mobis deslocados (${dx >= 0 ? '+' : ''}${dx}, ${dy >= 0 ? '+' : ''}${dy}).`);
+        } finally {
+            rodando = false;
+        }
+    }
+
+    async function girarMobisQuarto() {
+        if (rodando) return alert('Ja existe uma acao em andamento! Clique em Parar primeiro.');
+        if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) return alert('WebSocket desconectado!');
+        const floorList = liveRoom.floorFurni || [];
+        if (floorList.length === 0) return updateUIStatus('Nenhum mobi de chao no quarto atual.');
+
+        rodando = true;
+        abortTask = false;
+        try {
+            for (let i = 0; i < floorList.length; i++) {
+                if (abortTask) break;
+                const m = floorList[i];
+                const nextDir = ((Number(m.dir) || 0) + 2) % 8;
+                enviarWS(buildMoveFloorPacket(Number(m.id), m.x, m.y, nextDir));
+                showProgress(i + 1, floorList.length);
+                if (i % 5 === 0 || i === floorList.length - 1) {
+                    updateUIStatus(`Girando mobis [${i + 1}/${floorList.length}]...`);
+                }
+                await sleep(55);
+            }
+            updateUIStatus(abortTask ? 'Rotacao interrompida.' : `${floorList.length} mobis girados (+90 graus).`);
+        } finally {
+            rodando = false;
+        }
+    }
+
+    async function aplicarWiredsManual() {
+        if (rodando) return alert('Ja existe uma acao em andamento! Clique em Parar primeiro.');
+        if (!activeSocket || activeSocket.readyState !== WebSocket.OPEN) return alert('WebSocket desconectado!');
+        if (!roomData.wiredConfigs || roomData.wiredConfigs.length === 0) {
+            return alert('Nenhum Wired salvo no quarto copiado!');
+        }
+        rodando = true;
+        abortTask = false;
+        try {
+            const qtd = await aplicarWiredsQuarto();
+            updateUIStatus(`Wireds aplicados: ${qtd}/${roomData.wiredConfigs.length}.`);
+        } finally {
+            rodando = false;
+        }
+    }
+
+    // ==========================================
+    // 18. INTERFACE IMGUI SUITE v11.0
+    // ==========================================
+    function injetarEstilosImGui() {
+        if (document.getElementById('cloner-imgui-styles')) return;
+        const st = document.createElement('style');
+        st.id = 'cloner-imgui-styles';
+        st.textContent = `
+            #cloner-panel {
+                position: fixed; top: 24px; left: 24px; width: 382px;
+                background: #0b0e14; border: 1px solid #1e293b;
+                border-radius: 10px; padding: 10px; color: #e2e8f0;
+                font-family: 'Segoe UI', Inter, system-ui, sans-serif; font-size: 11.5px;
+                z-index: 2147483647; box-shadow: 0 18px 45px rgba(0,0,0,0.75);
+                user-select: none; backdrop-filter: blur(8px);
+            }
+            #cloner-panel * { box-sizing: border-box; }
+            #cloner-header {
+                cursor: move; display: flex; justify-content: space-between; align-items: center;
+                padding: 4px 6px 8px; border-bottom: 1px solid #1e293b; margin-bottom: 8px;
+            }
+            .rc-title { font-weight: 700; font-size: 12.5px; letter-spacing: 0.4px; color: #10b981; display: flex; align-items: center; gap: 6px; }
+            .rc-ws-pill { font-family: ui-monospace, monospace; font-size: 10.5px; padding: 2px 7px; border-radius: 999px; background: #111827; border: 1px solid #1f2937; }
+            .rc-close { cursor: pointer; color: #64748b; font-size: 14px; padding: 2px 6px; border-radius: 4px; }
+            .rc-close:hover { color: #f8fafc; background: #1e293b; }
+            .rc-card {
+                background: #111622; border: 1px solid #1e293b; border-radius: 7px;
+                padding: 7px 9px; margin-bottom: 8px; font-size: 11px; line-height: 1.5; color: #cbd5e1;
+                display: grid; grid-template-columns: 1fr 1fr; gap: 2px 8px;
+            }
+            .rc-card-full { grid-column: span 2; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+            .rc-tabs { display: flex; gap: 4px; margin-bottom: 8px; background: #111622; padding: 3px; border-radius: 7px; border: 1px solid #1e293b; }
+            .rc-tab {
+                flex: 1; padding: 5px 6px; border: none; border-radius: 5px; background: transparent;
+                color: #94a3b8; font-size: 11px; font-weight: 600; cursor: pointer; transition: all .12s;
+            }
+            .rc-tab:hover { color: #e2e8f0; }
+            .rc-tab.active { background: #1e293b; color: #10b981; }
+            .rc-pane { display: none; }
+            .rc-pane.active { display: block; }
+            .rc-row { display: flex; gap: 5px; margin-bottom: 6px; align-items: center; }
+            .rc-btn {
+                border: 1px solid #293548; border-radius: 6px; padding: 7px 6px; font-size: 11px;
+                font-weight: 600; color: #e2e8f0; background: #161d2b; cursor: pointer; transition: filter .12s, background .12s;
+            }
+            .rc-btn:hover { background: #1e293b; }
+            .rc-btn-primary { background: #4f46e5; border-color: #6366f1; color: #fff; }
+            .rc-btn-primary:hover { background: #4338ca; }
+            .rc-btn-emerald { background: #059669; border-color: #10b981; color: #fff; }
+            .rc-btn-emerald:hover { background: #047857; }
+            .rc-btn-teal { background: #0d9488; border-color: #14b8a6; color: #fff; }
+            .rc-btn-teal:hover { background: #0f766e; }
+            .rc-btn-cyan { background: #0284c7; border-color: #0ea5e9; color: #fff; }
+            .rc-btn-cyan:hover { background: #0369a1; }
+            .rc-btn-violet { background: #7c3aed; border-color: #8b5cf6; color: #fff; }
+            .rc-btn-violet:hover { background: #6d28d9; }
+            .rc-btn-amber { background: #b45309; border-color: #d97706; color: #fff; }
+            .rc-btn-amber:hover { background: #92400e; }
+            .rc-btn-danger { background: #be123c; border-color: #e11d48; color: #fff; }
+            .rc-btn-danger:hover { background: #9f1239; }
+            .rc-chk-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; margin-bottom: 7px; }
+            .rc-chk {
+                display: flex; align-items: center; gap: 5px; cursor: pointer; font-size: 10.5px;
+                background: #111622; padding: 5px 7px; border-radius: 6px; border: 1px solid #1e293b;
+            }
+            .rc-chk:hover { border-color: #334155; }
+            .rc-input, .rc-select {
+                background: #111622; color: #e2e8f0; border: 1px solid #293548;
+                border-radius: 6px; padding: 5px 7px; font-size: 11px; outline: none;
+            }
+            .rc-input:focus, .rc-select:focus { border-color: #10b981; }
+            .rc-sec-title { font-size: 10px; text-transform: uppercase; letter-spacing: 0.6px; color: #64748b; margin: 6px 0 4px; font-weight: 700; }
+            .rc-progress-wrap { background: #111622; border: 1px solid #1e293b; border-radius: 4px; height: 7px; width: 100%; margin-bottom: 6px; overflow: hidden; }
+            #cloner-progress-bar { background: linear-gradient(90deg, #10b981, #38bdf8); height: 100%; width: 0%; transition: width 0.15s; }
+            #cloner-status { background: #07090d; border: 1px solid #1e293b; padding: 6px 8px; border-radius: 6px; text-align: center; font-size: 10.5px; color: #94a3b8; font-family: ui-monospace, monospace; }
+            #cloner-sniffer-log { background: #05070a; border: 1px solid #1e293b; border-radius: 6px; padding: 6px; height: 220px; overflow-y: auto; font-family: ui-monospace, monospace; font-size: 10px; line-height: 1.45; user-select: text; }
+            .rc-pkt-row { border-bottom: 1px solid #0f172a; padding: 2px 0; word-break: break-all; }
+            .rc-pkt-in { color: #38bdf8; font-weight: 700; }
+            .rc-pkt-out { color: #f472b6; font-weight: 700; }
+            .rc-muted { color: #64748b; }
+            .rc-ascii { color: #94a3b8; }
+        `;
+        document.head.appendChild(st);
+    }
+
     function criarInterface() {
         if (document.getElementById('cloner-panel')) return;
+        injetarEstilosImGui();
 
         const btnToggle = document.createElement('div');
         btnToggle.id = 'cloner-toggle-ball';
-        btnToggle.innerText = '🏰';
-        btnToggle.title = 'Abrir/Fechar Clonador v8.0 (F2)';
+        btnToggle.innerText = 'RC';
+        btnToggle.title = 'Abrir/Fechar Room Cloner v11.0 (F2)';
         btnToggle.style.cssText = `
-            position: fixed; bottom: 20px; left: 20px; width: 44px; height: 44px;
-            background: linear-gradient(135deg, #10b981, #059669); border-radius: 50%;
-            display: flex; align-items: center; justify-content: center; font-size: 22px;
+            position: fixed; bottom: 20px; left: 20px; width: 42px; height: 42px;
+            background: linear-gradient(135deg, #10b981, #0284c7); border: 1px solid #34d399;
+            border-radius: 10px; display: flex; align-items: center; justify-content: center;
+            font-size: 13px; font-weight: 800; font-family: ui-monospace, monospace;
             color: #fff; cursor: pointer; z-index: 2147483646;
-            box-shadow: 0 4px 15px rgba(0,0,0,0.5); user-select: none;
+            box-shadow: 0 6px 18px rgba(0,0,0,0.55); user-select: none;
         `;
         document.body.appendChild(btnToggle);
 
         const panel = document.createElement('div');
         panel.id = 'cloner-panel';
-        panel.style.cssText = `
-            position: fixed; top: 30px; left: 30px; width: 348px;
-            background: rgba(16, 18, 24, 0.97); border: 2px solid #10b981;
-            border-radius: 12px; padding: 13px; color: #fff;
-            font-family: 'Segoe UI', Tahoma, sans-serif; font-size: 12px;
-            z-index: 2147483647; box-shadow: 0 10px 35px rgba(0,0,0,0.8);
-            user-select: none;
-        `;
 
         panel.innerHTML = `
-            <div id="cloner-header" style="cursor: move; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #2c303a; padding-bottom: 8px; margin-bottom: 9px;">
-                <span style="font-weight: bold; color: #10b981; font-size: 13px;">⚡ ROOM CLONER v10.3 PRO</span>
-                <span id="cloner-ws" style="font-size: 11px; color: ${activeSocket ? '#4ade80' : '#f87171'};">${activeSocket ? '🟢 WS' : '🔴 WS'}</span>
-                <span id="cloner-close" style="cursor: pointer; color: #888; font-size: 14px;">✕</span>
+            <div id="cloner-header">
+                <span class="rc-title">ROOM CLONER <span style="font-size:10px;color:#38bdf8;">v11.0</span></span>
+                <span id="cloner-ws" class="rc-ws-pill" style="color:${activeSocket ? '#4ade80' : '#f87171'};">${activeSocket ? 'WS ON' : 'WS OFF'}</span>
+                <span id="cloner-close" class="rc-close">X</span>
             </div>
 
-            <div style="background: #22252d; padding: 8px; border-radius: 6px; margin-bottom: 9px; font-size: 11px; line-height: 1.55; color: #cbd5e1;">
-                Atual: <b id="lbl-live">0 mobis</b> | Cache: <b id="lbl-cache">0</b> | Dims: <b id="lbl-dims">5x5</b><br>
-                Salvo: <b id="lbl-copied">Nenhum</b><br>
-                Floor: <b id="lbl-floor">-</b> | Parede: <b id="lbl-wallh">-</b>
+            <div class="rc-card">
+                <div>Atual: <b id="lbl-live">0 mobis</b></div>
+                <div>Cache: <b id="lbl-cache">0</b> | Dims: <b id="lbl-dims">5x5</b></div>
+                <div class="rc-card-full">Salvo: <b id="lbl-copied">Nenhum</b></div>
+                <div>Floor: <b id="lbl-floor">-</b></div>
+                <div>Parede: <b id="lbl-wallh">-</b></div>
             </div>
 
-            <div style="display: flex; gap: 5px; margin-bottom: 5px;">
-                <button id="btn-auto-copy-buy" style="flex: 2.2; padding: 9px; background: #5865f2; color: #fff; font-weight: bold; border: none; border-radius: 7px; cursor: pointer; font-size: 11.5px;">
-                    🚀 1. Copiar & Comprar Tudo
-                </button>
-                <button id="btn-only-copy" title="Só salva o quarto sem comprar nada" style="flex: 1; padding: 9px 4px; background: #3b4252; color: #fff; font-weight: bold; border: none; border-radius: 7px; cursor: pointer; font-size: 11px;">
-                    📸 Copiar
-                </button>
-                <button id="btn-skip-scan" title="Pular busca extra no catálogo e comprar o que já achou" style="display: none; padding: 9px 7px; background: #d97706; color: #fff; font-weight: bold; border: none; border-radius: 7px; cursor: pointer; font-size: 11px;">
-                    ⏭️ Pular
-                </button>
+            <div class="rc-tabs">
+                <button class="rc-tab active" data-tab="clonar">Clonar</button>
+                <button class="rc-tab" data-tab="ferramentas">Ferramentas</button>
+                <button class="rc-tab" data-tab="pacotes">Pacotes</button>
             </div>
 
-            <div style="display: flex; gap: 5px; margin-bottom: 5px;">
-                <button id="btn-auto-floor-orig" title="Aplica o Floorplan Original direto (OUT 875, aceita 64x64)" style="flex: 1.05; padding: 7px 5px; background: #334155; color: #fff; font-weight: bold; border: 1px solid #64748b; border-radius: 7px; cursor: pointer; font-size: 10.5px;">
-                    ⚡ 2. Floor Orig
-                </button>
-                <button id="btn-area-picker" title="Escolher onde construir dentro de um quarto grande (quadrado do tamanho do quarto)" style="flex: 1; padding: 7px 5px; background: #2b2d31; color: #cbd5e1; font-weight: bold; border: 1px solid #444; border-radius: 7px; cursor: pointer; font-size: 10.5px;">
-                    📐 Área (Orig)
-                </button>
-                <button id="btn-floor-mobis" title="Remove ('x') todos os espaços vazios do floor sem mobis (ideal para Pixel Art!)" style="flex: 0.95; padding: 7px 5px; background: #0369a1; color: #fff; font-weight: bold; border: 1px solid #38bdf8; border-radius: 7px; cursor: pointer; font-size: 10.5px;">
-                    ✂️ Só Mobis
-                </button>
-                <button id="btn-floorplan" title="Copiar código limpo para Ctrl+V" style="padding: 7px 8px; background: #4f545c; color: #fff; font-weight: bold; border: none; border-radius: 7px; cursor: pointer; font-size: 11px;">
-                    📋
-                </button>
+            <div class="rc-pane active" id="rc-pane-clonar">
+                <div class="rc-row">
+                    <button id="btn-auto-copy-buy" class="rc-btn rc-btn-primary" style="flex:2.2;">1. Copiar & Comprar</button>
+                    <button id="btn-only-copy" class="rc-btn" style="flex:1;" title="So salva o quarto sem comprar nada">Copiar</button>
+                    <button id="btn-skip-scan" class="rc-btn rc-btn-amber" style="display:none;padding:7px 8px;">Pular</button>
+                </div>
+
+                <div class="rc-row">
+                    <button id="btn-auto-floor-orig" class="rc-btn" style="flex:1.1;">2. Floor Orig</button>
+                    <button id="btn-area-picker" class="rc-btn" style="flex:1;">Area (Orig)</button>
+                    <button id="btn-floor-mobis" class="rc-btn rc-btn-cyan" style="flex:0.95;">So Mobis</button>
+                    <button id="btn-floorplan" class="rc-btn" style="padding:7px 9px;" title="Copiar Floorplan">FP</button>
+                </div>
+
+                <div id="row-floor-temp" class="rc-row" style="display:none;">
+                    <button id="btn-auto-floor-temp" class="rc-btn rc-btn-cyan" style="flex:1;">Aplicar Floor Temp (0)</button>
+                    <button id="btn-floorplan-temp" class="rc-btn" style="padding:7px 9px;" title="Copiar Floor Temp">FP</button>
+                </div>
+
+                <div class="rc-row">
+                    <button id="btn-build" class="rc-btn rc-btn-emerald" style="flex:1;">3. Construir Quarto</button>
+                </div>
+                <div class="rc-row">
+                    <button id="btn-verify-fix" class="rc-btn rc-btn-teal" style="flex:1;">4. Verificar & Corrigir</button>
+                </div>
+
+                <div class="rc-row">
+                    <button id="btn-pixel-art" class="rc-btn rc-btn-violet" style="flex:1.3;">Pixel Art</button>
+                    <button id="btn-recolocar-paredes" class="rc-btn rc-btn-cyan" style="flex:1;">Paredes</button>
+                    <button id="btn-hide-walls" class="rc-btn" style="flex:0.85;">Hide</button>
+                    <button id="btn-only-colors" class="rc-btn" style="flex:0.75;">Cor</button>
+                    <button id="btn-reset-room" class="rc-btn rc-btn-amber" style="flex:0.7;">Reset</button>
+                </div>
+
+                <div class="rc-chk-grid">
+                    <label class="rc-chk" style="color:#4ade80;"><input type="checkbox" id="chk-use-tool" checked style="accent-color:#4ade80;"><span>Altura Auto</span></label>
+                    <label class="rc-chk" style="color:#c084fc;"><input type="checkbox" id="chk-copy-state" checked style="accent-color:#c084fc;"><span>Cores Auto</span></label>
+                    <label class="rc-chk" style="color:#38bdf8;"><input type="checkbox" id="chk-auto-flow" checked style="accent-color:#38bdf8;"><span>Auto-Fluxo</span></label>
+                    <label class="rc-chk" style="color:#fbbf24;"><input type="checkbox" id="chk-deep-scan" style="accent-color:#fbbf24;"><span>Busca Extra</span></label>
+                    <label class="rc-chk" style="color:#f472b6;grid-column:span 2;"><input type="checkbox" id="chk-copy-wired" checked style="accent-color:#f472b6;"><span>Copiar & Aplicar Wireds (se houver no quarto)</span></label>
+                </div>
+
+                <div class="rc-row">
+                    <select id="sel-speed" class="rc-select" style="flex:1;">
+                        <option value="85">Ultra Burst 3x (85ms)</option>
+                        <option value="120" selected>Turbo Burst 2x (120ms)</option>
+                        <option value="180">Rapido Seguro (180ms)</option>
+                        <option value="300">Anti-Lag (300ms)</option>
+                    </select>
+                    <button id="btn-stop" class="rc-btn rc-btn-danger" style="padding:6px 12px;">Parar</button>
+                </div>
+
+                <div class="rc-row">
+                    <button id="btn-copy-fail-log" class="rc-btn" style="flex:1.4;">Log (0)</button>
+                    <button id="btn-export-room" class="rc-btn" style="flex:0.8;">Exp JSON</button>
+                    <button id="btn-import-room" class="rc-btn" style="flex:0.8;">Imp JSON</button>
+                    <button id="btn-debug-headers" class="rc-btn" style="flex:0.8;">Debug</button>
+                </div>
             </div>
 
-            <div id="row-floor-temp" style="display: none; gap: 5px; margin-bottom: 6px;">
-                <button id="btn-auto-floor-temp" title="Aplica Floor Temp direto (OUT 875, abre X e rebaixa pisos altos)" style="flex: 1; padding: 7px 6px; background: #0369a1; color: #fff; font-weight: bold; border: 1px solid #38bdf8; border-radius: 7px; cursor: pointer; font-size: 11px;">
-                    ⚡ Aplicar Floor Temp (0)
-                </button>
-                <button id="btn-floorplan-temp" title="Copiar Floor Temp limpo para Ctrl+V" style="padding: 7px 10px; background: #0c4a6e; color: #e0f2fe; font-weight: bold; border: none; border-radius: 7px; cursor: pointer; font-size: 11px;">
-                    📋
-                </button>
+            <div class="rc-pane" id="rc-pane-ferramentas">
+                <div class="rc-sec-title">Recolhedor Rapido (Limpar Quarto)</div>
+                <div class="rc-row">
+                    <button id="btn-pickup-all" class="rc-btn rc-btn-danger" style="flex:1;">Recolher Tudo</button>
+                    <button id="btn-pickup-floor" class="rc-btn" style="flex:1;">So Chao</button>
+                    <button id="btn-pickup-wall" class="rc-btn" style="flex:1;">So Parede</button>
+                </div>
+                <div class="rc-row">
+                    <input id="inp-pickup-filter" class="rc-input" style="flex:1;" placeholder="Filtrar nome/key (ex: wf_, block)">
+                    <button id="btn-pickup-filter" class="rc-btn rc-btn-amber">Recolher Filtro</button>
+                </div>
+
+                <div class="rc-sec-title">Construtor em Lote (Quarto Atual)</div>
+                <div class="rc-row">
+                    <button id="btn-move-up" class="rc-btn" style="flex:1;">Y -1</button>
+                    <button id="btn-move-down" class="rc-btn" style="flex:1;">Y +1</button>
+                    <button id="btn-move-left" class="rc-btn" style="flex:1;">X -1</button>
+                    <button id="btn-move-right" class="rc-btn" style="flex:1;">X +1</button>
+                    <button id="btn-rotate-all" class="rc-btn rc-btn-cyan" style="flex:1.2;">Girar +90</button>
+                </div>
+
+                <div class="rc-sec-title">Wireds Salvos</div>
+                <div class="rc-row">
+                    <button id="btn-apply-wired-now" class="rc-btn rc-btn-violet" style="flex:1;">Aplicar Wireds no Quarto Atual</button>
+                </div>
             </div>
 
-            <button id="btn-build" style="width: 100%; padding: 9px; background: #10b981; color: #fff; font-weight: bold; border: none; border-radius: 7px; cursor: pointer; margin-bottom: 6px; font-size: 12px;">
-                🔨 3. Construir Quarto (Burst Pipeline)
-            </button>
-
-            <button id="btn-verify-fix" style="width: 100%; padding: 8px; background: #0d9488; color: #fff; font-weight: bold; border: none; border-radius: 7px; cursor: pointer; margin-bottom: 6px; font-size: 12px;">
-                🔍 4. Verificar & Corrigir Faltantes
-            </button>
-
-            <div style="display: flex; gap: 5px; margin-bottom: 7px;">
-                <button id="btn-pixel-art" title="Gerar Pixel Art de qualquer imagem (Chão, Em Pé ou Os Dois) usando Blocos Coloridos HEX" style="flex: 1.25; padding: 6px 4px; background: linear-gradient(135deg,#db2777,#9333ea); color: #fff; font-weight: bold; border: none; border-radius: 6px; cursor: pointer; font-size: 10.5px;">
-                    🎨 Pixel Art
-                </button>
-                <button id="btn-recolocar-paredes" style="flex: 1; padding: 6px 4px; background: #0284c7; color: #fff; font-weight: bold; border: none; border-radius: 6px; cursor: pointer; font-size: 10.5px;">
-                    🖼️ Paredes
-                </button>
-                <button id="btn-hide-walls" title="Esconder paredes (:hidewalls) + restaurar floor se estiver em Temp" style="flex: 1; padding: 6px 4px; background: #7c3aed; color: #fff; font-weight: bold; border: none; border-radius: 6px; cursor: pointer; font-size: 10.5px;">
-                    🙈 Hide
-                </button>
-                <button id="btn-only-colors" style="flex: 0.8; padding: 6px 4px; background: #6d28d9; color: #fff; font-weight: bold; border: none; border-radius: 6px; cursor: pointer; font-size: 10.5px;">
-                    🎨 Cor
-                </button>
-                <button id="btn-reset-room" style="flex: 0.8; padding: 6px 4px; background: #b45309; color: #fff; font-weight: bold; border: none; border-radius: 6px; cursor: pointer; font-size: 10.5px;">
-                    🔄
-                </button>
+            <div class="rc-pane" id="rc-pane-pacotes">
+                <div class="rc-row">
+                    <label class="rc-chk" style="flex:1;color:#38bdf8;"><input type="checkbox" id="chk-sniffer-on" style="accent-color:#38bdf8;"><span>Capturar RX/TX ao vivo</span></label>
+                    <select id="sel-sniffer-dir" class="rc-select">
+                        <option value="ALL">Todos</option>
+                        <option value="IN">RX (IN)</option>
+                        <option value="OUT">TX (OUT)</option>
+                    </select>
+                    <button id="btn-sniffer-clear" class="rc-btn">Limpar</button>
+                </div>
+                <div class="rc-row">
+                    <input id="inp-sniffer-filter" class="rc-input" style="flex:1;" placeholder="Filtrar por nome, ID ou texto (ex: WIRED, 383)">
+                </div>
+                <div id="cloner-sniffer-log"></div>
             </div>
 
-            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 5px; margin-bottom: 7px;">
-                <label style="display: flex; align-items: center; gap: 4px; cursor: pointer; color: #4ade80; font-size: 10px; background: #1c1d22; padding: 5px 6px; border-radius: 6px; border: 1px solid #2d3039;">
-                    <input type="checkbox" id="chk-use-tool" checked style="accent-color: #4ade80; cursor: pointer;">
-                    <span>🧱 Altura Auto</span>
-                </label>
-                <label style="display: flex; align-items: center; gap: 4px; cursor: pointer; color: #c084fc; font-size: 10px; background: #1c1d22; padding: 5px 6px; border-radius: 6px; border: 1px solid #2d3039;">
-                    <input type="checkbox" id="chk-copy-state" checked style="accent-color: #c084fc; cursor: pointer;">
-                    <span>🎨 Cores Auto</span>
-                </label>
-                <label title="Aplica Floor Temp -> Constrói Chão -> Restaura Floor Orig -> Coloca Paredes + HideWalls em 1 clique!" style="display: flex; align-items: center; gap: 4px; cursor: pointer; color: #38bdf8; font-size: 10px; background: #1c1d22; padding: 5px 6px; border-radius: 6px; border: 1px solid #2d3039;">
-                    <input type="checkbox" id="chk-auto-flow" checked style="accent-color: #38bdf8; cursor: pointer;">
-                    <span>🪄 Auto-Fluxo</span>
-                </label>
-                <label title="Se marcado, varre páginas extras do catálogo caso um item não esteja no índice rápido" style="display: flex; align-items: center; gap: 4px; cursor: pointer; color: #fbbf24; font-size: 10px; background: #1c1d22; padding: 5px 6px; border-radius: 6px; border: 1px solid #2d3039;">
-                    <input type="checkbox" id="chk-deep-scan" style="accent-color: #fbbf24; cursor: pointer;">
-                    <span>🔎 Busca Extra</span>
-                </label>
-                <label title="Se o quarto tiver Wireds, copia e aplica as configurações deles automaticamente" style="display: flex; align-items: center; gap: 4px; cursor: pointer; color: #f472b6; font-size: 10px; background: #1c1d22; padding: 5px 6px; border-radius: 6px; border: 1px solid #2d3039; grid-column: span 2;">
-                    <input type="checkbox" id="chk-copy-wired" checked style="accent-color: #f472b6; cursor: pointer;">
-                    <span>⚡ Copiar Wireds (se houver no quarto)</span>
-                </label>
+            <div class="rc-progress-wrap">
+                <div id="cloner-progress-bar"></div>
             </div>
 
-            <div style="display: flex; gap: 5px; align-items: center; margin-bottom: 6px;">
-                <select id="sel-speed" style="flex: 1; background: #2b2d31; color: #fff; border: 1px solid #444; border-radius: 5px; padding: 5px; font-size: 11px;">
-                    <option value="85">⚡ Ultra Burst 3x (85ms)</option>
-                    <option value="120" selected>🔥 Turbo Burst 2x (120ms)</option>
-                    <option value="180">🎯 Rápido Seguro (180ms)</option>
-                    <option value="300">🛡️ Anti-Lag (300ms)</option>
-                </select>
-                <button id="btn-stop" style="padding: 5px 12px; background: #da373c; color: #fff; border: none; border-radius: 5px; cursor: pointer; font-size: 11px; font-weight: bold;">🛑 Parar</button>
-            </div>
-
-            <div style="display: flex; gap: 4px; margin-bottom: 8px;">
-                <button id="btn-copy-fail-log" style="flex: 1.5; padding: 5px 4px; background: #2b2d31; color: #cbd5e1; border: 1px solid #444; border-radius: 6px; cursor: pointer; font-size: 10.5px;">
-                    📋 Log (0)
-                </button>
-                <button id="btn-export-room" title="Salvar quarto em arquivo .json" style="flex: 0.7; padding: 5px 4px; background: #2b2d31; color: #cbd5e1; border: 1px solid #444; border-radius: 6px; cursor: pointer; font-size: 10.5px;">
-                    💾 Exp
-                </button>
-                <button id="btn-import-room" title="Carregar quarto de arquivo .json" style="flex: 0.7; padding: 5px 4px; background: #2b2d31; color: #cbd5e1; border: 1px solid #444; border-radius: 6px; cursor: pointer; font-size: 10.5px;">
-                    📂 Imp
-                </button>
-                <button id="btn-debug-headers" style="flex: 0.9; padding: 5px 4px; background: #2b2d31; color: #cbd5e1; border: 1px solid #444; border-radius: 6px; cursor: pointer; font-size: 10.5px;">
-                    🕵️ Debug
-                </button>
-            </div>
-
-            <div style="background: #111; border-radius: 4px; height: 8px; width: 100%; margin-bottom: 7px; overflow: hidden;">
-                <div id="cloner-progress-bar" style="background: #10b981; height: 100%; width: 0%; transition: width 0.15s;"></div>
-            </div>
-
-            <div id="cloner-status" style="background: #111214; padding: 6px; border-radius: 4px; text-align: center; font-size: 11px; color: #949ba4;">
-                Pronto! v10.3 PRO: CIEDE2000 + Sierra Lite + Area Average + Bas-Relief 3D.
+            <div id="cloner-status">
+                Pronto! v11.0 Suite Completa (Cloner + Wireds + Ferramentas + Sniffer).
             </div>
         `;
 
         document.body.appendChild(panel);
+
+        // Tabs
+        panel.querySelectorAll('.rc-tab').forEach(tabBtn => {
+            tabBtn.addEventListener('click', () => {
+                panel.querySelectorAll('.rc-tab').forEach(b => b.classList.remove('active'));
+                panel.querySelectorAll('.rc-pane').forEach(p => p.classList.remove('active'));
+                tabBtn.classList.add('active');
+                const pane = document.getElementById(`rc-pane-${tabBtn.dataset.tab}`);
+                if (pane) pane.classList.add('active');
+            });
+        });
 
         const alternar = () => { panel.style.display = (panel.style.display === 'none') ? 'block' : 'none'; };
         btnToggle.onclick = alternar;
@@ -7615,7 +7863,7 @@
         document.getElementById('btn-only-copy').onclick = soCopiarQuarto;
         document.getElementById('btn-skip-scan').onclick = () => {
             skipExtraCatalogScan = true;
-            updateUIStatus('⏭️ Pulando busca extra no catálogo...');
+            updateUIStatus('Pulando busca extra no catalogo...');
         };
         document.getElementById('btn-auto-floor-orig').onclick = () => aplicarFloorDireto(false);
         document.getElementById('btn-area-picker').onclick = abrirSeletorAreaNoQuarto;
@@ -7636,7 +7884,44 @@
         document.getElementById('btn-debug-headers').onclick = toggleDebugGravacao;
         document.getElementById('btn-stop').onclick = () => {
             abortTask = true;
-            updateUIStatus('🛑 Ação interrompida.');
+            updateUIStatus('Acao interrompida.');
+        };
+
+        // Tab Ferramentas
+        document.getElementById('btn-pickup-all').onclick = () => recolherMobisQuarto('all');
+        document.getElementById('btn-pickup-floor').onclick = () => recolherMobisQuarto('floor');
+        document.getElementById('btn-pickup-wall').onclick = () => recolherMobisQuarto('wall');
+        document.getElementById('btn-pickup-filter').onclick = () => {
+            recolherMobisQuarto('filter', document.getElementById('inp-pickup-filter')?.value || '');
+        };
+        document.getElementById('btn-move-up').onclick = () => deslocarMobisQuarto(0, -1);
+        document.getElementById('btn-move-down').onclick = () => deslocarMobisQuarto(0, 1);
+        document.getElementById('btn-move-left').onclick = () => deslocarMobisQuarto(-1, 0);
+        document.getElementById('btn-move-right').onclick = () => deslocarMobisQuarto(1, 0);
+        document.getElementById('btn-rotate-all').onclick = girarMobisQuarto;
+        document.getElementById('btn-apply-wired-now').onclick = aplicarWiredsManual;
+
+        // Tab Pacotes
+        const rerenderSniffer = () => {
+            const box = document.getElementById('cloner-sniffer-log');
+            if (!box) return;
+            box.innerHTML = '';
+            for (const e of snifferLogs) renderizarSnifferLinha(e);
+        };
+        document.getElementById('chk-sniffer-on').onchange = (e) => {
+            snifferAtivo = e.target.checked;
+        };
+        document.getElementById('sel-sniffer-dir').onchange = (e) => {
+            snifferFiltroDir = e.target.value;
+            rerenderSniffer();
+        };
+        document.getElementById('inp-sniffer-filter').oninput = (e) => {
+            snifferFiltroTxt = e.target.value;
+            rerenderSniffer();
+        };
+        document.getElementById('btn-sniffer-clear').onclick = () => {
+            snifferLogs.length = 0;
+            rerenderSniffer();
         };
 
         let pX = 0, pY = 0, iX = 0, iY = 0;
@@ -7689,7 +7974,7 @@
     function atualizarWSStatus(online) {
         const dot = document.getElementById('cloner-ws');
         if (dot) {
-            dot.textContent = online ? '🟢 WS' : '🔴 WS';
+            dot.textContent = online ? 'WS ON' : 'WS OFF';
             dot.style.color = online ? '#4ade80' : '#f87171';
         }
     }

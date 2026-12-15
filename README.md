@@ -26,6 +26,9 @@ Atalhos: `F2` abre/fecha, `F4` pausa mimic, `F8` liga disparador, `F9` liga entr
 
 - Salva o quarto no IndexedDB (não perde se der F5) e permite exportar/importar JSON
 - Cola um quarto pequeno dentro de um maior usando o seletor de área
+- Copia e restaura configurações de Wireds automaticamente (com remapeamento de IDs)
+- Aba **Ferramentas**: recolhedor rápido (tudo, chão, parede ou filtro) e construtor em lote (mover X/Y e girar +90°)
+- Aba **Pacotes**: inspetor WebSocket ao vivo (RX/TX) com filtro por header/ID
 - Confere o inventário antes e compra o que falta no catálogo em paralelo
 - Monta pixel art e estátua 3D usando os blocos só-moedas
 
