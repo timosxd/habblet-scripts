@@ -1,0 +1,17 @@
+{
+  "name": "habblet-scripts",
+  "version": "15.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Scripts Tampermonkey para Habblet",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xitinhodev/habblet-scripts.git"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "check": "node scripts/build.mjs && node --check tampermonkey.user.js && node --check room-cloner.user.js && node --test tests/*.test.mjs"
+  }
+}
