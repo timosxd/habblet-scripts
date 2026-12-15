@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Habblet Room Cloner
 // @namespace    https://github.com/xitinhodev/habblet-scripts
-// @version      11.0
+// @version      11.1
 // @description  Suite completa de quarto no Habblet: copiar/colar (chao, parede, pintura, wireds), recolhedor rapido, construtor em lote, pixel art / estatua 3D e inspetor de pacotes.
 // @author       xitinho
 // @homepageURL  https://github.com/xitinhodev/habblet-scripts
@@ -7643,6 +7643,9 @@
                         <option value="sil_light">Silhueta (Ignora Escuro)</option>
                     </select>
                 </div>
+                <div class="rc-row">
+                    <input id="pm-url" class="rc-input" style="flex:1;" placeholder="Ou cole URL de imagem + Enter">
+                </div>
 
                 <div class="rc-row">
                     <label style="font-size:11px;color:#94a3b8;">Grade (L x A):</label>
@@ -7692,105 +7695,115 @@
         };
 
         const resolverSpritePostIt = () => {
+            const conhecidos = new Set([1356479577, 1356478358]);
+            for (const it of (inventory || [])) {
+                if (it && it.type === 'I' && conhecidos.has(it.spriteId)) return it.spriteId;
+            }
             for (const [k, v] of furniDimsMap.entries()) {
-                if (k.startsWith('I_') && String(v?.name || '').toLowerCase() === 'post_it') {
-                    return parseInt(k.slice(2), 10);
+                const ks = String(k);
+                if (ks.startsWith('I_') && String(v?.name || '').toLowerCase() === 'post_it') {
+                    return parseInt(ks.slice(2), 10);
                 }
             }
             return 1356479577;
         };
 
         const gerarGrid = () => {
-            const canvas = document.getElementById('pm-canvas');
-            const ctx = canvas.getContext('2d');
-            const w = Math.max(4, Math.min(64, parseInt(document.getElementById('pm-w').value, 10) || 24));
-            const h = Math.max(4, Math.min(64, parseInt(document.getElementById('pm-h').value, 10) || 18));
-            const mode = document.getElementById('pm-mode').value;
-            const side = document.getElementById('pm-side').value;
-            const wx = parseInt(document.getElementById('pm-wx').value, 10) || 0;
-            const wy = parseInt(document.getElementById('pm-wy').value, 10) || 0;
-            const lx0 = parseInt(document.getElementById('pm-lx').value, 10) || 0;
-            const ly0 = parseInt(document.getElementById('pm-ly').value, 10) || 0;
-            const sx = parseInt(document.getElementById('pm-sx').value, 10) || 12;
-            const sy = parseInt(document.getElementById('pm-sy').value, 10) || 14;
+            const infoEl = document.getElementById('pm-info');
+            try {
+                const canvas = document.getElementById('pm-canvas');
+                const ctx = canvas.getContext('2d');
+                const w = Math.max(4, Math.min(64, parseInt(document.getElementById('pm-w').value, 10) || 24));
+                const h = Math.max(4, Math.min(64, parseInt(document.getElementById('pm-h').value, 10) || 18));
+                const mode = document.getElementById('pm-mode').value;
+                const side = document.getElementById('pm-side').value;
+                const wx = parseInt(document.getElementById('pm-wx').value, 10) || 0;
+                const wy = parseInt(document.getElementById('pm-wy').value, 10) || 0;
+                const lx0 = parseInt(document.getElementById('pm-lx').value, 10) || 0;
+                const ly0 = parseInt(document.getElementById('pm-ly').value, 10) || 0;
+                const sx = parseInt(document.getElementById('pm-sx').value, 10) || 12;
+                const sy = parseInt(document.getElementById('pm-sy').value, 10) || 14;
 
-            canvas.width = w * 8;
-            canvas.height = h * 8;
-            ctx.fillStyle = '#0f172a';
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
+                canvas.width = w * 8;
+                canvas.height = h * 8;
+                ctx.fillStyle = '#0f172a';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-            if (!loadedImg) return;
+                if (!loadedImg) return;
 
-            const off = document.createElement('canvas');
-            off.width = w;
-            off.height = h;
-            const octx = off.getContext('2d');
-            octx.drawImage(loadedImg, 0, 0, w, h);
-            const imgData = octx.getImageData(0, 0, w, h);
-            const d = imgData.data;
+                const off = document.createElement('canvas');
+                off.width = w;
+                off.height = h;
+                const octx = off.getContext('2d');
+                octx.drawImage(loadedImg, 0, 0, w, h);
+                const imgData = octx.getImageData(0, 0, w, h);
+                const d = imgData.data;
 
-            const buf = new Float32Array(w * h * 3);
-            for (let i = 0; i < w * h; i++) {
-                buf[i * 3] = d[i * 4];
-                buf[i * 3 + 1] = d[i * 4 + 1];
-                buf[i * 3 + 2] = d[i * 4 + 2];
-            }
-
-            lastItems = [];
-            const spriteId = resolverSpritePostIt();
-
-            for (let y = 0; y < h; y++) {
-                for (let x = 0; x < w; x++) {
-                    const idx = (y * w + x) * 3;
-                    const alpha = d[(y * w + x) * 4 + 3];
-                    if (alpha < 64) continue;
-
-                    const r = Math.max(0, Math.min(255, buf[idx]));
-                    const g = Math.max(0, Math.min(255, buf[idx + 1]));
-                    const b = Math.max(0, Math.min(255, buf[idx + 2]));
-                    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-
-                    if (mode === 'sil_dark' && lum > 205) continue;
-                    if (mode === 'sil_light' && lum < 55) continue;
-
-                    const picked = closestColor(r, g, b);
-                    if (mode === 'dither') {
-                        const er = (r - picked.r) / 8;
-                        const eg = (g - picked.g) / 8;
-                        const eb = (b - picked.b) / 8;
-                        const pushErr = (nx, ny) => {
-                            if (nx >= 0 && nx < w && ny >= 0 && ny < h) {
-                                const ni = (ny * w + nx) * 3;
-                                buf[ni] += er; buf[ni + 1] += eg; buf[ni + 2] += eb;
-                            }
-                        };
-                        pushErr(x + 1, y); pushErr(x + 2, y);
-                        pushErr(x - 1, y + 1); pushErr(x, y + 1); pushErr(x + 1, y + 1);
-                        pushErr(x, y + 2);
-                    }
-
-                    ctx.fillStyle = `#${picked.hex}`;
-                    ctx.fillRect(x * 8, y * 8, 7, 7);
-
-                    const rawLx = lx0 + x * sx;
-                    const tileShift = Math.floor(rawLx / 32);
-                    const localLx = ((rawLx % 32) + 32) % 32;
-                    const tileX = side === 'r' ? wx + tileShift : wx;
-                    const tileY = side === 'l' ? wy + tileShift : wy;
-                    const localLy = ly0 + y * sy;
-
-                    lastItems.push({
-                        spriteId,
-                        spriteName: 'post_it',
-                        type: 'I',
-                        key: `I_${spriteId}`,
-                        location: `:w=${tileX},${tileY} l=${localLx},${localLy} ${side}`,
-                        state: picked.hex,
-                        stuffData: picked.hex
-                    });
+                const buf = new Float32Array(w * h * 3);
+                for (let i = 0; i < w * h; i++) {
+                    buf[i * 3] = d[i * 4];
+                    buf[i * 3 + 1] = d[i * 4 + 1];
+                    buf[i * 3 + 2] = d[i * 4 + 2];
                 }
+
+                lastItems = [];
+                const spriteId = resolverSpritePostIt();
+
+                for (let y = 0; y < h; y++) {
+                    for (let x = 0; x < w; x++) {
+                        const idx = (y * w + x) * 3;
+                        const alpha = d[(y * w + x) * 4 + 3];
+                        if (alpha < 64) continue;
+
+                        const r = Math.max(0, Math.min(255, buf[idx]));
+                        const g = Math.max(0, Math.min(255, buf[idx + 1]));
+                        const b = Math.max(0, Math.min(255, buf[idx + 2]));
+                        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+
+                        if (mode === 'sil_dark' && lum > 205) continue;
+                        if (mode === 'sil_light' && lum < 55) continue;
+
+                        const picked = closestColor(r, g, b);
+                        if (mode === 'dither') {
+                            const er = (r - picked.r) / 8;
+                            const eg = (g - picked.g) / 8;
+                            const eb = (b - picked.b) / 8;
+                            const pushErr = (nx, ny) => {
+                                if (nx >= 0 && nx < w && ny >= 0 && ny < h) {
+                                    const ni = (ny * w + nx) * 3;
+                                    buf[ni] += er; buf[ni + 1] += eg; buf[ni + 2] += eb;
+                                }
+                            };
+                            pushErr(x + 1, y); pushErr(x + 2, y);
+                            pushErr(x - 1, y + 1); pushErr(x, y + 1); pushErr(x + 1, y + 1);
+                            pushErr(x, y + 2);
+                        }
+
+                        ctx.fillStyle = `#${picked.hex}`;
+                        ctx.fillRect(x * 8, y * 8, 7, 7);
+
+                        const rawLx = lx0 + x * sx;
+                        const tileShift = Math.floor(rawLx / 32);
+                        const localLx = ((rawLx % 32) + 32) % 32;
+                        const tileX = side === 'r' ? wx + tileShift : wx;
+                        const tileY = side === 'l' ? wy + tileShift : wy;
+                        const localLy = ly0 + y * sy;
+
+                        lastItems.push({
+                            spriteId,
+                            spriteName: 'post_it',
+                            type: 'I',
+                            key: `I_${spriteId}`,
+                            location: `:w=${tileX},${tileY} l=${localLx},${localLy} ${side}`,
+                            state: picked.hex,
+                            stuffData: picked.hex
+                        });
+                    }
+                }
+                if (infoEl) infoEl.textContent = `${w}x${h} -> ${lastItems.length} Post-its necessarios`;
+            } catch (err) {
+                if (infoEl) infoEl.textContent = `Erro ao processar imagem: ${err.message}`;
             }
-            document.getElementById('pm-info').textContent = `${w}x${h} -> ${lastItems.length} Post-its necessarios`;
         };
 
         const loadFile = async (file) => {
@@ -7843,6 +7856,17 @@
             const f = e.target.files?.[0];
             if (f) loadFile(f);
         };
+        document.getElementById('pm-url').onkeydown = (e) => {
+            if (e.key !== 'Enter') return;
+            const u = e.target.value.trim();
+            if (!u) return;
+            const infoEl = document.getElementById('pm-info');
+            const img = new Image();
+            img.crossOrigin = 'anonymous';
+            img.onload = () => { loadedImg = img; gerarGrid(); };
+            img.onerror = () => { if (infoEl) infoEl.textContent = 'URL bloqueada por CORS. Baixe e selecione o arquivo.'; };
+            img.src = u;
+        };
         ['pm-mode', 'pm-w', 'pm-h', 'pm-side', 'pm-wx', 'pm-wy', 'pm-lx', 'pm-ly', 'pm-sx', 'pm-sy'].forEach(id => {
             document.getElementById(id).onchange = gerarGrid;
         });
@@ -7880,7 +7904,9 @@
             try {
                 await carregarInventarioCompleto();
                 const spriteId = resolverSpritePostIt();
-                const disponiveis = (inventory || []).filter(it => it.type === 'I' && it.spriteId === spriteId).map(it => it.itemId);
+                const disponiveis = (inventory || []).filter(it =>
+                    it.type === 'I' && (it.spriteId === spriteId || it.spriteId === 1356479577 || it.spriteId === 1356478358)
+                ).map(it => it.itemId);
                 if (disponiveis.length < lastItems.length) {
                     const cont = confirm(`Voce tem ${disponiveis.length} Post-its no inventario e o mosaico pede ${lastItems.length}. Colocar ate onde der?`);
                     if (!cont) return;
