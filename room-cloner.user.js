@@ -7635,7 +7635,7 @@
 
                 <div class="rc-row">
                     <input type="file" id="pm-file" accept="image/*" style="display:none">
-                    <button id="pm-pick" class="rc-btn rc-btn-primary" style="flex:1.2;">Escolher Imagem</button>
+                    <label for="pm-file" id="pm-pick" class="rc-btn rc-btn-primary" style="flex:1.2;text-align:center;">Escolher Imagem</label>
                     <select id="pm-mode" class="rc-select" style="flex:1.4;">
                         <option value="dither">4 Cores (Dither Atkinson)</option>
                         <option value="flat">4 Cores (Blocos)</option>
@@ -7793,15 +7793,36 @@
             document.getElementById('pm-info').textContent = `${w}x${h} -> ${lastItems.length} Post-its necessarios`;
         };
 
-        const loadFile = (file) => {
+        const loadFile = async (file) => {
             if (!file) return;
-            const rd = new FileReader();
-            rd.onload = () => {
-                const img = new Image();
-                img.onload = () => { loadedImg = img; gerarGrid(); };
-                img.src = rd.result;
+            const infoEl = document.getElementById('pm-info');
+            try {
+                if (typeof createImageBitmap === 'function') {
+                    loadedImg = await createImageBitmap(file);
+                    gerarGrid();
+                    return;
+                }
+            } catch {}
+            const objUrl = URL.createObjectURL(file);
+            const img = new Image();
+            img.onload = () => {
+                URL.revokeObjectURL(objUrl);
+                loadedImg = img;
+                gerarGrid();
             };
-            rd.readAsDataURL(file);
+            img.onerror = () => {
+                URL.revokeObjectURL(objUrl);
+                if (infoEl) infoEl.textContent = 'Erro ao carregar imagem. Tente PNG/JPG local.';
+            };
+            img.src = objUrl;
+        };
+
+        const pmCanvas = document.getElementById('pm-canvas');
+        pmCanvas.ondragover = (e) => e.preventDefault();
+        pmCanvas.ondrop = (e) => {
+            e.preventDefault();
+            const f = e.dataTransfer?.files?.[0];
+            if (f) loadFile(f);
         };
 
         const onPaste = (e) => {
@@ -7818,8 +7839,10 @@
         document.getElementById('pm-close').onclick = fechar;
         modal.onclick = (e) => { if (e.target === modal) fechar(); };
 
-        document.getElementById('pm-pick').onclick = () => document.getElementById('pm-file').click();
-        document.getElementById('pm-file').onchange = (e) => loadFile(e.target.files?.[0]);
+        document.getElementById('pm-file').onchange = (e) => {
+            const f = e.target.files?.[0];
+            if (f) loadFile(f);
+        };
         ['pm-mode', 'pm-w', 'pm-h', 'pm-side', 'pm-wx', 'pm-wy', 'pm-lx', 'pm-ly', 'pm-sx', 'pm-sy'].forEach(id => {
             document.getElementById(id).onchange = gerarGrid;
         });
