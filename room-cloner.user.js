@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Habblet Room Cloner
 // @namespace    https://github.com/xitinhodev/habblet-scripts
-// @version      11.1
+// @version      11.2
 // @description  Suite completa de quarto no Habblet: copiar/colar (chao, parede, pintura, wireds), recolhedor rapido, construtor em lote, pixel art / estatua 3D e inspetor de pacotes.
 // @author       xitinho
 // @homepageURL  https://github.com/xitinhodev/habblet-scripts
@@ -7904,14 +7904,56 @@
             try {
                 await carregarInventarioCompleto();
                 const spriteId = resolverSpritePostIt();
-                const disponiveis = (inventory || []).filter(it =>
-                    it.type === 'I' && (it.spriteId === spriteId || it.spriteId === 1356479577 || it.spriteId === 1356478358)
-                ).map(it => it.itemId);
-                if (disponiveis.length < lastItems.length) {
-                    const cont = confirm(`Voce tem ${disponiveis.length} Post-its no inventario e o mosaico pede ${lastItems.length}. Colocar ate onde der?`);
-                    if (!cont) return;
+                const matchPostIt = (it) => it && it.type === 'I' && (it.spriteId === spriteId || it.spriteId === 1356479577 || it.spriteId === 1356478358);
+                let disponiveis = (inventory || []).filter(matchPostIt).map(it => it.itemId);
+
+                if (disponiveis.length < lastItems.length && !abortTask) {
+                    const falta = lastItems.length - disponiveis.length;
+                    updateUIStatus(`Faltam ${falta} Post-its. Buscando no catalogo...`);
+
+                    const keysCandidatas = [`I_${spriteId}`, 'I_1356479577', 'I_1356478358'];
+                    let catInfo = keysCandidatas.map(k => spriteCatalogCache[k]).find(Boolean);
+
+                    if (!catInfo) {
+                        await pedirIndiceCatalogo();
+                        const paginas = new Set();
+                        for (const sid of [spriteId, 1356479577, 1356478358]) {
+                            const ps = spriteToPagesMap.get(sid);
+                            if (ps) ps.forEach(pid => paginas.add(pid));
+                        }
+                        const lista = [...paginas].filter(pid => !paginasAbertasSessao.has(pid));
+                        if (lista.length > 0) await abrirPaginasEmLote(lista, 6, 1500);
+                        catInfo = keysCandidatas.map(k => spriteCatalogCache[k]).find(Boolean);
+                    }
+
+                    if (catInfo) {
+                        const porCompra = Math.max(1, catInfo.prodCount || 1);
+                        let comprasNec = Math.ceil(falta / porCompra);
+                        const maxLote = catInfo.bundle ? 10 : 1;
+                        let comprados = 0;
+                        const totalCompras = comprasNec;
+                        while (comprasNec > 0 && !abortTask) {
+                            const qtd = Math.min(maxLote, comprasNec);
+                            comprados += qtd;
+                            updateUIStatus(`Comprando Post-its (${comprados}/${totalCompras})...`);
+                            showProgress(comprados, totalCompras);
+                            await comprarComConfirmacao(catInfo.pageId, catInfo.offerId, qtd, catInfo.extra || '', 1400);
+                            comprasNec -= qtd;
+                            await sleep(75);
+                        }
+                        await sleep(400);
+                        await carregarInventarioCompleto();
+                        disponiveis = (inventory || []).filter(matchPostIt).map(it => it.itemId);
+                    } else {
+                        updateUIStatus('Post-it nao encontrado automaticamente no catalogo. Usando os do inventario.');
+                    }
                 }
+
                 const limite = Math.min(disponiveis.length, lastItems.length);
+                if (limite === 0) {
+                    updateUIStatus('Nenhum Post-it disponivel no inventario.');
+                    return;
+                }
                 for (let i = 0; i < limite; i++) {
                     if (abortTask) break;
                     const itemId = disponiveis[i];
